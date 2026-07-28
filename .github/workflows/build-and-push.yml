@@ -1,0 +1,95 @@
+# based on https://docs.github.com/en/actions/use-cases-and-examples/publishing-packages/publishing-docker-images#publishing-images-to-github-packages
+name: Create and publish a ClickHouse compat Docker image
+
+# Modern ClickHouse is built for the x86-64-v3 baseline (AVX2/FMA/BMI2), so the
+# official clickhouse-server image crashes with SIGILL on CPUs without AVX2.
+# Upstream publishes a "compat" (plain x86-64 / SSE2) binary, but ONLY for the
+# rolling `master` branch - there are no versioned compat builds, and it is not
+# shipped as a Docker image. This workflow bakes that rolling compat binary into
+# the official image and pins it by sha256 so every build is reproducible. When
+# master moves, the validate job fails until CLICKHOUSE_COMPAT_SHA256 is bumped
+# (a source-controlled update). See README for why compat is unsupported.
+on:
+  push:
+    branches: [trunk]
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  BASE_IMAGE: clickhouse/clickhouse-server
+  BASE_TAG: head
+  CLICKHOUSE_COMPAT_URL: https://builds.clickhouse.com/master/amd64compat/clickhouse
+  CLICKHOUSE_COMPAT_SHA256: "2c267f1f2f488d00f36578e8c3c92c17cd10362c5624e67c695230b65669d74b"
+  PATCH_VERSION: "1.0.0"
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      short_sha: ${{ steps.check.outputs.short_sha }}
+      ch_version: ${{ steps.check.outputs.ch_version }}
+    steps:
+      - name: Verify compat binary matches the pinned digest and capture its version
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL "$CLICKHOUSE_COMPAT_URL" -o /tmp/clickhouse
+          actual="$(sha256sum /tmp/clickhouse | awk '{print $1}')"
+          if [ "$actual" != "$CLICKHOUSE_COMPAT_SHA256" ]; then
+            echo "::error::Compat binary digest changed (ClickHouse master moved). Pinned=$CLICKHOUSE_COMPAT_SHA256 actual=$actual. Update CLICKHOUSE_COMPAT_SHA256 in the workflow and commit."
+            exit 1
+          fi
+          echo "short_sha=${CLICKHOUSE_COMPAT_SHA256:0:12}" >> "$GITHUB_OUTPUT"
+          chmod +x /tmp/clickhouse
+          # ubuntu-latest has AVX2, so the SSE2-baseline compat binary runs here.
+          ch_version="$(/tmp/clickhouse server --version 2>&1 | head -1)"
+          echo "ClickHouse version: $ch_version"
+          echo "ch_version=$ch_version" >> "$GITHUB_OUTPUT"
+
+  build-and-push:
+    needs: [validate]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    steps:
+      - name: Repo checkout
+        uses: actions/checkout@v7
+      - name: Container registry login
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=compat-${{ needs.validate.outputs.short_sha }}-img-${{ env.PATCH_VERSION }}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.title=clickhouse-compat
+            org.opencontainers.image.version=${{ needs.validate.outputs.ch_version }}
+      - name: Build and push
+        id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: ./docker
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            CLICKHOUSE_COMPAT_URL=${{ env.CLICKHOUSE_COMPAT_URL }}
+            CLICKHOUSE_COMPAT_SHA256=${{ env.CLICKHOUSE_COMPAT_SHA256 }}
+      - name: Generate artifact attestation
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
