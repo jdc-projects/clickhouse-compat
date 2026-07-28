@@ -44,7 +44,9 @@ jobs:
           echo "short_sha=${CLICKHOUSE_COMPAT_SHA256:0:12}" >> "$GITHUB_OUTPUT"
           chmod +x /tmp/clickhouse
           # ubuntu-latest has AVX2, so the SSE2-baseline compat binary runs here.
-          ch_version="$(/tmp/clickhouse server --version 2>&1 | head -1)"
+          # The compat binary is self-decompressing and prints "Decompressing..."
+          # first, so skip that line to capture the real version.
+          ch_version="$(/tmp/clickhouse server --version 2>&1 | grep -v -i 'decompress' | sed '/^$/d' | head -1)"
           echo "ClickHouse version: $ch_version"
           echo "ch_version=$ch_version" >> "$GITHUB_OUTPUT"
 
